@@ -7,3 +7,4 @@ scikit-image
 pydicom
 Pillow
 numpy
+flask-cors
