@@ -2,6 +2,7 @@ import os
 import io
 import base64
 import tempfile
+import traceback
 
 import numpy as np
 from PIL import Image
@@ -16,11 +17,16 @@ from werkzeug.utils import secure_filename
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "dcm"}
 UPLOAD_DIR = tempfile.gettempdir()
 
+# Turn segmentation ON/OFF via env var
+ENABLE_SEGMENTATION = os.environ.get("ENABLE_SEGMENTATION", "0") == "1"
+
+# Optional: local PSPNet weights path (your pspnet_chestxray_best_model_4.pth)
+PSPNET_WEIGHTS_PATH = os.environ.get("PSPNET_WEIGHTS_PATH", "")
+
 # Lazy-load heavy radiology dependencies and models only when used
 _rad_cache = {"initialized": False, "error": None}
 
 app = Flask(__name__)
-# Allow browser calls from any origin (you can restrict this to your domain later)
 CORS(app, resources={r"/*": {"origins": "*"}})
 
 # -------------------------------------------------------------------
@@ -34,7 +40,10 @@ def allowed_file(filename: str) -> bool:
 def _load_radiology_stack():
     """
     Lazily import torch / torchxrayvision / skimage and load models.
-    Cached in _rad_cache so it's done only once per container instance.
+    - Classification (DenseNet) MUST load for the API to work.
+    - Segmentation (PSPNet) is OPTIONAL, controlled by:
+        ENABLE_SEGMENTATION + PSPNET_WEIGHTS_PATH
+      Any segmentation failure is logged but non-fatal.
     """
     if _rad_cache["initialized"]:
         if _rad_cache["error"] is not None:
@@ -44,39 +53,27 @@ def _load_radiology_stack():
             _rad_cache["xrv"],
             _rad_cache["skio"],
             _rad_cache["transform_cls"],
-            _rad_cache["transform_seg"],
+            _rad_cache.get("transform_seg"),
             _rad_cache["classification_model"],
-            _rad_cache["segmentation_model"],
+            _rad_cache.get("segmentation_model"),
         )
 
+    # ---- 1) Classification stack (fatal if it fails) ----
     try:
         import torch as _torch
         import torchxrayvision as _xrv
         import skimage.io as _skio
         import torchvision.transforms as _T
 
-        # Classification preprocessing
         transform_cls = _T.Compose(
             [
                 _xrv.datasets.XRayCenterCrop(),
                 _xrv.datasets.XRayResizer(224),
             ]
         )
-        # Segmentation preprocessing
-        transform_seg = _T.Compose(
-            [
-                _xrv.datasets.XRayCenterCrop(),
-                _xrv.datasets.XRayResizer(512),
-            ]
-        )
 
-        # Classification model
         classification_model = _xrv.models.DenseNet(weights="densenet121-res224-all")
         classification_model.eval()
-
-        # Segmentation model (PSPNet baseline from torchxrayvision)
-        segmentation_model = _xrv.baseline_models.chestx_det.PSPNet()
-        segmentation_model.eval()
 
         _rad_cache.update(
             {
@@ -86,33 +83,84 @@ def _load_radiology_stack():
                 "xrv": _xrv,
                 "skio": _skio,
                 "transform_cls": transform_cls,
-                "transform_seg": transform_seg,
                 "classification_model": classification_model,
-                "segmentation_model": segmentation_model,
+                "transform_seg": None,
+                "segmentation_model": None,
             }
-        )
-
-        return (
-            _torch,
-            _xrv,
-            _skio,
-            transform_cls,
-            transform_seg,
-            classification_model,
-            segmentation_model,
         )
 
     except Exception as e:
-        _rad_cache.update(
-            {
-                "initialized": True,
-                "error": RuntimeError(
-                    "Radiology analysis dependencies failed to load. "
-                    "Please install: torch, torchvision, scikit-image, torchxrayvision."
-                ),
-            }
+        traceback.print_exc()
+        err = RuntimeError(
+            "Radiology analysis dependencies for classification failed to load. "
+            "Please ensure torch, torchvision, scikit-image, torchxrayvision are installed."
         )
-        raise _rad_cache["error"] from e
+        _rad_cache["error"] = err
+        raise err from e
+
+    # ---- 2) OPTIONAL segmentation stack (non-fatal) ----
+    _torch = _rad_cache["torch"]
+    _xrv = _rad_cache["xrv"]
+    _skio = _rad_cache["skio"]
+
+    transform_seg = None
+    segmentation_model = None
+
+    if ENABLE_SEGMENTATION:
+        try:
+            import torchvision.transforms as _T
+
+            if not PSPNET_WEIGHTS_PATH or not os.path.exists(PSPNET_WEIGHTS_PATH):
+                print(
+                    f"[WARN] ENABLE_SEGMENTATION=1 but PSPNET_WEIGHTS_PATH='{PSPNET_WEIGHTS_PATH}' "
+                    "is not a valid file. Segmentation will be disabled."
+                )
+            else:
+                print(f"[INFO] ENABLE_SEGMENTATION=1, loading PSPNet weights from {PSPNET_WEIGHTS_PATH}")
+
+                transform_seg = _T.Compose(
+                    [
+                        _xrv.datasets.XRayCenterCrop(),
+                        _xrv.datasets.XRayResizer(512),
+                    ]
+                )
+
+                # Your torchxrayvision version: PSPNet() takes NO 'weights' kwarg
+                segmentation_model = _xrv.baseline_models.chestx_det.PSPNet()
+
+                import torch as torch_mod
+                state = torch_mod.load(PSPNET_WEIGHTS_PATH, map_location="cpu")
+                segmentation_model.load_state_dict(state)
+                segmentation_model.eval()
+
+                print("[INFO] PSPNet segmentation model loaded successfully.")
+
+        except Exception:
+            traceback.print_exc()
+            print(
+                "[WARN] PSPNet segmentation model failed to load. "
+                "Segmentation will be disabled; classification will still work."
+            )
+            transform_seg = None
+            segmentation_model = None
+    else:
+        print(
+            "[INFO] ENABLE_SEGMENTATION is not 1. "
+            "Segmentation (heatmaps) is disabled; classification only."
+        )
+
+    _rad_cache["transform_seg"] = transform_seg
+    _rad_cache["segmentation_model"] = segmentation_model
+
+    return (
+        _rad_cache["torch"],
+        _rad_cache["xrv"],
+        _rad_cache["skio"],
+        _rad_cache["transform_cls"],
+        transform_seg,
+        _rad_cache["classification_model"],
+        segmentation_model,
+    )
 
 
 def load_dicom_as_array(path: str) -> np.ndarray:
@@ -127,12 +175,12 @@ def load_dicom_as_array(path: str) -> np.ndarray:
 
 def predict_xray_full(image_path: str) -> dict:
     """
-    Run classification + segmentation.
+    Run classification always, and segmentation only if segmentation_model exists.
 
     Returns:
         {
           "predictions": { pathology_name: probability_float, ... },
-          "segmentation": { target_name: base64_png_mask, ... }
+          "segmentation": { target_name: base64_png_mask, ... }   # may be {}
         }
     """
     (
@@ -165,10 +213,6 @@ def predict_xray_full(image_path: str) -> dict:
     cls_img = transform_cls(img)  # (1,224,224)
     cls_tensor = torch.from_numpy(cls_img).unsqueeze(0)
 
-    # Segmentation preprocessing
-    seg_img = transform_seg(img)  # (1,512,512)
-    seg_tensor = torch.from_numpy(seg_img).unsqueeze(0)
-
     # Run classification
     with torch.no_grad():
         cls_out = classification_model(cls_tensor).squeeze().cpu().numpy()
@@ -177,6 +221,14 @@ def predict_xray_full(image_path: str) -> dict:
         pathology: float(score)
         for pathology, score in zip(classification_model.pathologies, cls_out)
     }
+
+    # If no segmentation model, return predictions only
+    if segmentation_model is None or transform_seg is None:
+        return {"predictions": preds, "segmentation": {}}
+
+    # Segmentation preprocessing
+    seg_img = transform_seg(img)  # (1,512,512)
+    seg_tensor = torch.from_numpy(seg_img).unsqueeze(0)
 
     # Run segmentation
     with torch.no_grad():
@@ -228,7 +280,7 @@ def analyze_xray():
         except FileNotFoundError as fnf:
             return jsonify({"error": str(fnf)}), 404
         except Exception as e:
-            # For production, you may want to hide internal error messages
+            traceback.print_exc()
             return jsonify({"error": str(e)}), 500
 
     return jsonify({"error": "File type not allowed"}), 400
@@ -236,14 +288,11 @@ def analyze_xray():
 
 @app.route("/health", methods=["GET"])
 def health():
-    """
-    Simple health check endpoint.
-    """
     return jsonify({"status": "ok"}), 200
 
 
 # -------------------------------------------------------------------
-# Main entrypoint (for local testing)
+# Main
 # -------------------------------------------------------------------
 
 if __name__ == "__main__":
