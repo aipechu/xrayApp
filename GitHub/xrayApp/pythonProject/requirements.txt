@@ -1,0 +1,9 @@
+flask
+gunicorn
+torch
+torchvision
+torchxrayvision
+scikit-image
+pydicom
+Pillow
+numpy
