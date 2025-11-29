@@ -15,13 +15,13 @@ from werkzeug.utils import secure_filename
 # -------------------------------------------------------------------
 
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "dcm"}
-UPLOAD_DIR = tempfile.gettempdir()
+
+# Use a tmp directory inside the container/app and ensure it exists
+UPLOAD_DIR = os.path.join(os.getcwd(), "tmp")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # Turn segmentation ON/OFF via env var
 ENABLE_SEGMENTATION = os.environ.get("ENABLE_SEGMENTATION", "0") == "1"
-
-# Optional: local PSPNet weights path (your pspnet_chestxray_best_model_4.pth)
-PSPNET_WEIGHTS_PATH = os.environ.get("PSPNET_WEIGHTS_PATH", "")
 
 # Lazy-load heavy radiology dependencies and models only when used
 _rad_cache = {"initialized": False, "error": None}
@@ -40,10 +40,12 @@ def allowed_file(filename: str) -> bool:
 def _load_radiology_stack():
     """
     Lazily import torch / torchxrayvision / skimage and load models.
+
     - Classification (DenseNet) MUST load for the API to work.
-    - Segmentation (PSPNet) is OPTIONAL, controlled by:
-        ENABLE_SEGMENTATION + PSPNET_WEIGHTS_PATH
-      Any segmentation failure is logged but non-fatal.
+      Uses TorchXRayVision's built-in auto-downloaded weights.
+    - Segmentation (PSPNet) is OPTIONAL, controlled by ENABLE_SEGMENTATION.
+      PSPNet is instantiated directly and TorchXRayVision will manage its own
+      weight download/cache. We do NOT manage any weights path here.
     """
     if _rad_cache["initialized"]:
         if _rad_cache["error"] is not None:
@@ -72,6 +74,7 @@ def _load_radiology_stack():
             ]
         )
 
+        # DenseNet with auto-downloaded weights
         classification_model = _xrv.models.DenseNet(weights="densenet121-res224-all")
         classification_model.eval()
 
@@ -96,12 +99,12 @@ def _load_radiology_stack():
             "Please ensure torch, torchvision, scikit-image, torchxrayvision are installed."
         )
         _rad_cache["error"] = err
+        _rad_cache["initialized"] = True
         raise err from e
 
     # ---- 2) OPTIONAL segmentation stack (non-fatal) ----
     _torch = _rad_cache["torch"]
     _xrv = _rad_cache["xrv"]
-    _skio = _rad_cache["skio"]
 
     transform_seg = None
     segmentation_model = None
@@ -110,35 +113,28 @@ def _load_radiology_stack():
         try:
             import torchvision.transforms as _T
 
-            if not PSPNET_WEIGHTS_PATH or not os.path.exists(PSPNET_WEIGHTS_PATH):
-                print(
-                    f"[WARN] ENABLE_SEGMENTATION=1 but PSPNET_WEIGHTS_PATH='{PSPNET_WEIGHTS_PATH}' "
-                    "is not a valid file. Segmentation will be disabled."
-                )
-            else:
-                print(f"[INFO] ENABLE_SEGMENTATION=1, loading PSPNet weights from {PSPNET_WEIGHTS_PATH}")
+            print(
+                "[INFO] ENABLE_SEGMENTATION=1, using TorchXRayVision PSPNet with "
+                "auto-managed weights (no manual weight path)."
+            )
 
-                transform_seg = _T.Compose(
-                    [
-                        _xrv.datasets.XRayCenterCrop(),
-                        _xrv.datasets.XRayResizer(512),
-                    ]
-                )
+            transform_seg = _T.Compose(
+                [
+                    _xrv.datasets.XRayCenterCrop(),
+                    _xrv.datasets.XRayResizer(512),
+                ]
+            )
 
-                # Your torchxrayvision version: PSPNet() takes NO 'weights' kwarg
-                segmentation_model = _xrv.baseline_models.chestx_det.PSPNet()
+            # PSPNet constructed directly; TorchXRayVision handles weights internally.
+            segmentation_model = _xrv.baseline_models.chestx_det.PSPNet()
+            segmentation_model.eval()
 
-                import torch as torch_mod
-                state = torch_mod.load(PSPNET_WEIGHTS_PATH, map_location="cpu")
-                segmentation_model.load_state_dict(state)
-                segmentation_model.eval()
-
-                print("[INFO] PSPNet segmentation model loaded successfully.")
+            print("[INFO] PSPNet segmentation model initialized (auto-downloaded weights).")
 
         except Exception:
             traceback.print_exc()
             print(
-                "[WARN] PSPNet segmentation model failed to load. "
+                "[WARN] PSPNet segmentation model failed to initialize. "
                 "Segmentation will be disabled; classification will still work."
             )
             transform_seg = None
@@ -163,13 +159,60 @@ def _load_radiology_stack():
     )
 
 
-def load_dicom_as_array(path: str) -> np.ndarray:
+def load_dicom_as_uint8(path: str) -> np.ndarray:
+    """
+    Load a DICOM file and return a 2D uint8 image suitable for display
+    and for TorchXRayVision normalization (0–255).
+    This includes slope/intercept, windowing and MONOCHROME1 handling.
+    """
     from pydicom import dcmread
 
     d = dcmread(path)
-    img = d.pixel_array.astype(float) * d.RescaleSlope + d.RescaleIntercept
-    img = np.clip(img, -1000, 400)
-    img = (img + 1000) / 1400.0
+    img = d.pixel_array.astype(np.float32)
+
+    # Rescale slope/intercept if present
+    slope = float(getattr(d, "RescaleSlope", 1.0))
+    intercept = float(getattr(d, "RescaleIntercept", 0.0))
+    img = img * slope + intercept
+
+    # Windowing
+    wc = getattr(d, "WindowCenter", None)
+    ww = getattr(d, "WindowWidth", None)
+
+    # Handle MultiValue (lists) from pydicom if present
+    try:
+        if hasattr(wc, "__len__"):
+            wc = float(wc[0])
+        else:
+            wc = float(wc)
+    except Exception:
+        wc = None
+
+    try:
+        if hasattr(ww, "__len__"):
+            ww = float(ww[0])
+        else:
+            ww = float(ww)
+    except Exception:
+        ww = None
+
+    # Default "lung-ish" window if none provided
+    if wc is not None and ww is not None:
+        low = wc - ww / 2.0
+        high = wc + ww / 2.0
+    else:
+        low, high = -1000.0, 400.0
+
+    img = np.clip(img, low, high)
+    img = (img - low) / (high - low + 1e-6)  # -> [0,1]
+
+    # Invert MONOCHROME1
+    photometric = getattr(d, "PhotometricInterpretation", "").upper()
+    if "MONOCHROME1" in photometric:
+        img = 1.0 - img
+
+    # To uint8
+    img = (img * 255.0).clip(0, 255).astype(np.uint8)
     return img
 
 
@@ -180,7 +223,8 @@ def predict_xray_full(image_path: str) -> dict:
     Returns:
         {
           "predictions": { pathology_name: probability_float, ... },
-          "segmentation": { target_name: base64_png_mask, ... }   # may be {}
+          "segmentation": { target_name: base64_png_mask, ... },  # may be {}
+          "base_image": base64_png_png_of_original_image
         }
     """
     (
@@ -193,27 +237,52 @@ def predict_xray_full(image_path: str) -> dict:
         segmentation_model,
     ) = _load_radiology_stack()
 
-    # Load image
-    ext = image_path.rsplit(".", 1)[1].lower()
-    if ext == "dcm":
-        img = load_dicom_as_array(image_path)
-    else:
-        try:
-            img = skio.imread(image_path)
-        except Exception:
-            img = np.array(Image.open(image_path).convert("RGB"), dtype=np.float32)
-        img = xrv.datasets.normalize(img, 255)
+    # ------------------------------------------------------------------
+    # 1) Load image in a display-friendly uint8 form (preview_uint8)
+    # ------------------------------------------------------------------
+    ext = os.path.splitext(image_path)[1].lower()
 
-    # Single channel
-    if img.ndim == 3:
-        img = img.mean(axis=2)
-    img = img.astype(np.float32)[None, ...]  # (1, H, W)
+    if ext == ".dcm":
+        # DICOM: windowed, MONOCHROME1 handled, 0–255 uint8
+        img_raw = load_dicom_as_uint8(image_path)  # 2D uint8
+    else:
+        # Standard image formats
+        try:
+            img_raw = skio.imread(image_path)
+        except Exception:
+            # Fallback with PIL
+            img_raw = np.array(Image.open(image_path).convert("L"))
+
+        # Convert to grayscale if RGB
+        if img_raw.ndim == 3:
+            img_raw = img_raw.mean(axis=2)
+
+        img_raw = img_raw.astype(np.uint8)
+
+    # This is the image we will show in preview and use for overlays
+    preview_uint8 = img_raw.copy()
+    H, W = preview_uint8.shape
+
+    # ------------------------------------------------------------------
+    # 2) Build model input with TorchXRayVision normalization
+    #    (normalize expects 0–255 image)
+    # ------------------------------------------------------------------
+    img_norm = xrv.datasets.normalize(img_raw, 255)  # dataset-normalized float
+
+    # Single channel [1, H, W]
+    img_norm = img_norm.astype(np.float32)
+    if img_norm.ndim == 3:
+        # Safety: force grayscale if something slipped through
+        img_norm = img_norm.mean(axis=2)
+    img_norm = img_norm[None, ...]  # (1, H, W)
 
     # Classification preprocessing
-    cls_img = transform_cls(img)  # (1,224,224)
-    cls_tensor = torch.from_numpy(cls_img).unsqueeze(0)
+    cls_img = transform_cls(img_norm)  # (1, 224, 224)
+    cls_tensor = torch.from_numpy(cls_img).unsqueeze(0)  # (1, 1, 224, 224)
 
-    # Run classification
+    # ------------------------------------------------------------------
+    # 3) Run classification
+    # ------------------------------------------------------------------
     with torch.no_grad():
         cls_out = classification_model(cls_tensor).squeeze().cpu().numpy()
 
@@ -222,30 +291,48 @@ def predict_xray_full(image_path: str) -> dict:
         for pathology, score in zip(classification_model.pathologies, cls_out)
     }
 
-    # If no segmentation model, return predictions only
-    if segmentation_model is None or transform_seg is None:
-        return {"predictions": preds, "segmentation": {}}
-
-    # Segmentation preprocessing
-    seg_img = transform_seg(img)  # (1,512,512)
-    seg_tensor = torch.from_numpy(seg_img).unsqueeze(0)
-
-    # Run segmentation
-    with torch.no_grad():
-        seg_out = segmentation_model(seg_tensor)  # (1, C, H, W)
-    seg_prob = torch.sigmoid(seg_out).squeeze(0).cpu().numpy()  # (C, H, W)
-
-    # Binarize at 0.5 and encode masks as base64 PNG
-    seg_mask = (seg_prob > 0.5).astype(np.uint8) * 255
+    # ------------------------------------------------------------------
+    # 4) Run segmentation (optional, failure-safe)
+    # ------------------------------------------------------------------
     masks_b64 = {}
-    for i, target in enumerate(segmentation_model.targets):
-        mimg = seg_mask[i]
-        pil_img = Image.fromarray(mimg)
-        buf = io.BytesIO()
-        pil_img.save(buf, format="PNG")
-        masks_b64[target] = base64.b64encode(buf.getvalue()).decode("ascii")
 
-    return {"predictions": preds, "segmentation": masks_b64}
+    if segmentation_model is not None and transform_seg is not None:
+        try:
+            seg_img = transform_seg(img_norm)  # (1, 512, 512)
+            seg_tensor = torch.from_numpy(seg_img).unsqueeze(0)  # (1, 1, 512, 512)
+
+            with torch.no_grad():
+                seg_out = segmentation_model(seg_tensor)  # (1, C, Hs, Ws)
+
+            seg_prob = torch.sigmoid(seg_out).squeeze(0).cpu().numpy()  # (C, Hs, Ws)
+            seg_mask = (seg_prob > 0.5).astype(np.uint8) * 255          # (C, Hs, Ws)
+
+            for i, target in enumerate(getattr(segmentation_model, "targets", [])):
+                mimg = seg_mask[i]  # (Hs, Ws)
+                # Resize mask to match preview dimensions so overlay aligns correctly
+                pil_mask = Image.fromarray(mimg).resize((W, H), resample=Image.BILINEAR)
+                buf = io.BytesIO()
+                pil_mask.save(buf, format="PNG")
+                masks_b64[target] = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        except Exception:
+            traceback.print_exc()
+            # On any segmentation failure, just skip masks
+            masks_b64 = {}
+
+    # ------------------------------------------------------------------
+    # 5) Encode base image for front-end preview (PNG)
+    # ------------------------------------------------------------------
+    pil_base = Image.fromarray(preview_uint8)
+    buf_base = io.BytesIO()
+    pil_base.save(buf_base, format="PNG")
+    base_image_b64 = base64.b64encode(buf_base.getvalue()).decode("ascii")
+
+    return {
+        "predictions": preds,
+        "segmentation": masks_b64,  # may be {} but always present
+        "base_image": base_image_b64,
+    }
 
 
 # -------------------------------------------------------------------
@@ -259,7 +346,8 @@ def analyze_xray():
     Returns:
       {
         "predictions": { pathology_name: probability, ... },
-        "segmentation": { target_name: base64_png_mask, ... }
+        "segmentation": { target_name: base64_png_mask, ... },
+        "base_image": base64_png_base_xray
       }
     """
     if "image" not in request.files:

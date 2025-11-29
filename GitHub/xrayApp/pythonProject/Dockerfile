@@ -1,53 +1,55 @@
-FROM python:3.11-slim
+# Use Ubuntu LTS (24.04 “Noble” – ships with Python 3.12)
+FROM ubuntu:24.04
 
 # -------------------------------------------------------------------
 # Base OS + system deps
 # -------------------------------------------------------------------
-ENV PYTHONDONTWRITEBYTECODE=1 \
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Install system packages needed by scikit-image, Pillow, etc. + wget
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-pip \
+    python3-venv \
     build-essential \
     libglib2.0-0 \
     libsm6 \
     libxext6 \
     libxrender-dev \
     wget \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# Make "python" and "pip" point to the system Python 3
+RUN ln -s /usr/bin/python3 /usr/local/bin/python && \
+    ln -s /usr/bin/pip3 /usr/local/bin/pip
 
 WORKDIR /app
 
 # -------------------------------------------------------------------
-# Python deps
+# Python deps (virtualenv)
 # -------------------------------------------------------------------
+# Create venv so we keep system Python clean
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
+
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-# -------------------------------------------------------------------
-# Download TorchXRayVision weights into its cache dir
-# For root in the container, TorchXRayVision cache is usually:
-#   /root/.torchxrayvision/models_data
-# PSPNet() and DenseNet(...) will look here via xrv.utils.get_cache_dir()
-# -------------------------------------------------------------------
-RUN mkdir -p /root/.torchxrayvision/models_data && \
-    cd /root/.torchxrayvision/models_data && \
-    wget -q https://github.com/mlmed/torchxrayvision/releases/download/v1/nih-pc-chex-mimic_ch-google-openi-kaggle-densenet121-d121-tw-lr001-rot45-tr15-sc15-seed0-best.pt && \
-    wget -q https://github.com/mlmed/torchxrayvision/releases/download/v1/pspnet_chestxray_best_model_4.pth
-
-# Enable segmentation inside the container
-ENV ENABLE_SEGMENTATION=1
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
 
 # -------------------------------------------------------------------
 # App code
 # -------------------------------------------------------------------
 COPY . .
 
-# Run your custom download script at build time
-RUN python download.py
+# Enable segmentation inside the container
+ENV ENABLE_SEGMENTATION=0
 
 # Cloud Run will inject $PORT; default 8080 is fine for local
 ENV PORT=8080
 
+# -------------------------------------------------------------------
 # Gunicorn entrypoint
+# -------------------------------------------------------------------
 CMD ["gunicorn", "-w", "2", "-b", "0.0.0.0:8080", "app:app"]
