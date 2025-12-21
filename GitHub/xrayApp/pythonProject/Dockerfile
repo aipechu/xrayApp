@@ -49,6 +49,9 @@ ENV ENABLE_SEGMENTATION=0
 # Cloud Run will inject $PORT; default 8080 is fine for local
 ENV PORT=8080
 
+# Warm up TorchXRayVision weights so they are cached in the image
+RUN python -c "import torchxrayvision as xrv; xrv.models.DenseNet(weights='densenet121-res224-all')"
+
 # -------------------------------------------------------------------
 # Gunicorn entrypoint
 # -------------------------------------------------------------------
